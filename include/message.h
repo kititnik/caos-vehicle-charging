@@ -12,7 +12,8 @@ typedef enum {
     MSG_ACTION,
     MSG_RESULT,
     MSG_END,
-    MSG_WATCH
+    MSG_WATCH,
+    MSG_BYE
 } MessageType;
 
 // always sent whole, fields not needed by the type are zero

@@ -17,7 +17,8 @@ typedef enum {
     ERR_CHARGER_BUSY,
     ERR_INCOMPATIBLE,
     ERR_NETWORK,
-    ERR_INTERRUPTED
+    ERR_INTERRUPTED,
+    ERR_TIMEOUT
 } ErrorCode;
 
 #endif //ERROR_CODE_H

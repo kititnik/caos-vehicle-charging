@@ -2,7 +2,6 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
-#include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,20 +11,20 @@
 
 static ErrorCode make_address(struct sockaddr_in* result, const char* address, const char* port);
 
-ErrorCode net_listen(const char* address, const char* port, int* fd) {
+ErrorCode net_bind(const char* address, const char* port, int* fd) {
     struct sockaddr_in result;
     ErrorCode error = make_address(&result, address, port);
     if (error != ERR_OK) {
         return error;
     }
 
-    *fd = socket(AF_INET, SOCK_STREAM, 0);
+    *fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (*fd < 0) {
         return ERR_NETWORK;
     }
     int yes = 1;
     setsockopt(*fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-    if (bind(*fd, (struct sockaddr*)&result, sizeof(result)) != 0 || listen(*fd, SOMAXCONN) != 0) {
+    if (bind(*fd, (struct sockaddr*)&result, sizeof(result)) != 0) {
         close(*fd);
         *fd = -1;
         return ERR_NETWORK;
@@ -33,15 +32,13 @@ ErrorCode net_listen(const char* address, const char* port, int* fd) {
     return ERR_OK;
 }
 
-ErrorCode net_accept(int listen_fd, int* fd, char* peer, size_t peer_size) {
-    struct sockaddr_in client;
-    socklen_t size = sizeof(client);
-    *fd = accept(listen_fd, (struct sockaddr*)&client, &size);
-    if (*fd < 0) {
-        return errno == EINTR ? ERR_INTERRUPTED : ERR_NETWORK;
+ErrorCode net_open(const char* address, const char* port, int* fd, struct sockaddr_in* server) {
+    ErrorCode error = make_address(server, address, port);
+    if (error != ERR_OK) {
+        return error;
     }
-    snprintf(peer, peer_size, "%s:%d", inet_ntoa(client.sin_addr), ntohs(client.sin_port));
-    return ERR_OK;
+    *fd = socket(AF_INET, SOCK_DGRAM, 0);
+    return *fd < 0 ? ERR_NETWORK : ERR_OK;
 }
 
 int net_can_read(int fd) {
@@ -52,59 +49,41 @@ int net_can_read(int fd) {
     return select(fd + 1, &set, NULL, NULL, &timeout) > 0;
 }
 
-ErrorCode net_connect(const char* address, const char* port, int* fd) {
-    struct sockaddr_in server;
-    ErrorCode error = make_address(&server, address, port);
-    if (error != ERR_OK) {
-        return error;
-    }
-
-    *fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (*fd < 0) {
-        return ERR_NETWORK;
-    }
-    if (connect(*fd, (struct sockaddr*)&server, sizeof(server)) != 0) {
-        error = errno == EINTR ? ERR_INTERRUPTED : ERR_NETWORK;
-        close(*fd);
-        *fd = -1;
-        return error;
-    }
-    return ERR_OK;
+int net_same_address(const struct sockaddr_in* a, const struct sockaddr_in* b) {
+    return a->sin_addr.s_addr == b->sin_addr.s_addr && a->sin_port == b->sin_port;
 }
 
-ErrorCode net_send(int fd, const Message* message) {
-    const char* bytes = (const char*)message;
-    size_t size = sizeof(*message);
-    while (size > 0) {
-        ssize_t done = write(fd, bytes, size);
-        if (done < 0 && errno == EINTR) {
-            return ERR_INTERRUPTED;
-        }
-        if (done <= 0) {
-            return ERR_NETWORK;
-        }
-        bytes += done;
-        size -= (size_t)done;
-    }
-    return ERR_OK;
+void net_address_string(const struct sockaddr_in* address, char* buffer, size_t size) {
+    snprintf(buffer, size, "%s:%d", inet_ntoa(address->sin_addr), ntohs(address->sin_port));
 }
 
-ErrorCode net_receive(int fd, Message* message) {
-    char* bytes = (char*)message;
-    size_t size = sizeof(*message);
-    while (size > 0) {
-        ssize_t done = read(fd, bytes, size);
-        if (done < 0 && errno == EINTR) {
-            return ERR_INTERRUPTED;
-        }
-        // 0 is the other side closed
-        if (done <= 0) {
-            return ERR_NETWORK;
-        }
-        bytes += done;
-        size -= (size_t)done;
+ErrorCode net_send_to(int fd, const struct sockaddr_in* to, const Message* message) {
+    ssize_t done = sendto(fd, message, sizeof(*message), 0, (const struct sockaddr*)to, sizeof(*to));
+    if (done < 0 && errno == EINTR) {
+        return ERR_INTERRUPTED;
     }
-    return ERR_OK;
+    return done == (ssize_t)sizeof(*message) ? ERR_OK : ERR_NETWORK;
+}
+
+ErrorCode net_receive_from(int fd, Message* message, struct sockaddr_in* from, int timeout_ms) {
+    fd_set set;
+    FD_ZERO(&set);
+    FD_SET(fd, &set);
+    struct timeval timeout = {timeout_ms / 1000, (timeout_ms % 1000) * 1000};
+    int ready = select(fd + 1, &set, NULL, NULL, timeout_ms < 0 ? NULL : &timeout);
+    if (ready < 0) {
+        return errno == EINTR ? ERR_INTERRUPTED : ERR_NETWORK;
+    }
+    if (ready == 0) {
+        return ERR_TIMEOUT;
+    }
+
+    socklen_t size = sizeof(*from);
+    ssize_t done = recvfrom(fd, message, sizeof(*message), 0, (struct sockaddr*)from, &size);
+    if (done < 0) {
+        return errno == EINTR ? ERR_INTERRUPTED : ERR_NETWORK;
+    }
+    return done == (ssize_t)sizeof(*message) ? ERR_OK : ERR_NETWORK;
 }
 
 static ErrorCode make_address(struct sockaddr_in* result, const char* address, const char* port) {
