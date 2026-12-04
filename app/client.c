@@ -1,4 +1,3 @@
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -7,8 +6,12 @@
 #include "logger.h"
 #include "net.h"
 
-static int run_vehicle(int fd, Logger* logger, int* now, const Message* welcome);
-static int run_charger(int fd, Logger* logger, int* now, const Message* welcome);
+#define HELLO_TIMEOUT_MS 1000
+#define HELLO_ATTEMPTS 10
+
+static int run_vehicle(int fd, const struct sockaddr_in* server, Logger* logger, int* now, const Message* welcome);
+static int run_charger(int fd, const struct sockaddr_in* server, Logger* logger, int* now, const Message* welcome);
+static ErrorCode receive(int fd, const struct sockaddr_in* server, Message* message);
 static void report_vehicle(Logger* logger, const Vehicle* before, const Vehicle* after);
 
 int main(int argc, char** argv) {
@@ -41,22 +44,30 @@ int main(int argc, char** argv) {
         fprintf(stderr, "Usage: %s --address <ip> --port <port> --role vehicle|charger --index <n>\n", argv[0]);
         return 1;
     }
-    // server gone gives an error from write instead of killing us
-    signal(SIGPIPE, SIG_IGN);
 
     int fd;
-    if (net_connect(address, port, &fd) != ERR_OK) {
-        fprintf(stderr, "cannot connect to %s:%s\n", address, port);
+    struct sockaddr_in server;
+    if (net_open(address, port, &fd, &server) != ERR_OK) {
+        fprintf(stderr, "cannot open socket for %s:%s\n", address, port);
         return 1;
     }
 
+    // hello or welcome may get lost, so ask again
+    Message hello;
+    memset(&hello, 0, sizeof(hello));
+    hello.type = MSG_HELLO;
+    hello.role = role;
+    hello.index = index;
     Message message;
-    memset(&message, 0, sizeof(message));
-    message.type = MSG_HELLO;
-    message.role = role;
-    message.index = index;
-    if (net_send(fd, &message) != ERR_OK || net_receive(fd, &message) != ERR_OK || message.type != MSG_WELCOME) {
-        fprintf(stderr, "server rejected the connection\n");
+    int welcomed = 0;
+    for (int i = 0; i < HELLO_ATTEMPTS && !welcomed; i++) {
+        struct sockaddr_in from;
+        welcomed = net_send_to(fd, &server, &hello) == ERR_OK &&
+                   net_receive_from(fd, &message, &from, HELLO_TIMEOUT_MS) == ERR_OK &&
+                   net_same_address(&from, &server) && message.type == MSG_WELCOME;
+    }
+    if (!welcomed) {
+        fprintf(stderr, "server rejected the connection or does not answer\n");
         close(fd);
         return 1;
     }
@@ -65,30 +76,30 @@ int main(int argc, char** argv) {
     int now = message.now;
     Logger logger;
     logger_init(&logger, &now, NULL);
-    int code = role == ORDER_VEHICLE ? run_vehicle(fd, &logger, &now, &message)
-                                     : run_charger(fd, &logger, &now, &message);
+    int code = role == ORDER_VEHICLE ? run_vehicle(fd, &server, &logger, &now, &message)
+                                     : run_charger(fd, &server, &logger, &now, &message);
     logger_close(&logger);
     close(fd);
     return code;
 }
 
 // get own state, decide, send back the action
-static int run_vehicle(int fd, Logger* logger, int* now, const Message* welcome) {
+static int run_vehicle(int fd, const struct sockaddr_in* server, Logger* logger, int* now, const Message* welcome) {
     Vehicle last = welcome->vehicle;
     logger_write(logger, "машина %d: ёмкость %.1f кВт·ч, заряд %.1f, цель %.1f кВт·ч, прибытие на такте %d",
                  last.id, last.capacity, last.current_charge, last.target_charge, last.arrival_time);
 
     Message message;
-    while (net_receive(fd, &message) == ERR_OK) {
+    while (receive(fd, server, &message) == ERR_OK) {
+        if (message.type != MSG_TICK && message.type != MSG_END) {
+            break;
+        }
         *now = message.now;
         report_vehicle(logger, &last, &message.vehicle);
         last = message.vehicle;
         if (message.type == MSG_END) {
             logger_write(logger, "моделирование завершено");
             return 0;
-        }
-        if (message.type != MSG_TICK) {
-            break;
         }
 
         VehicleAction action = vehicle_decide(&last, *now);
@@ -99,8 +110,9 @@ static int run_vehicle(int fd, Logger* logger, int* now, const Message* welcome)
         }
         memset(&message, 0, sizeof(message));
         message.type = MSG_ACTION;
+        message.now = *now;
         message.action = action;
-        if (net_send(fd, &message) != ERR_OK) {
+        if (net_send_to(fd, server, &message) != ERR_OK) {
             break;
         }
     }
@@ -109,7 +121,7 @@ static int run_vehicle(int fd, Logger* logger, int* now, const Message* welcome)
 }
 
 // get own state and car, charge it, send back the result
-static int run_charger(int fd, Logger* logger, int* now, const Message* welcome) {
+static int run_charger(int fd, const struct sockaddr_in* server, Logger* logger, int* now, const Message* welcome) {
     double tick_duration = welcome->tick_duration;
     Charger last = welcome->charger;
     logger_write(logger, "устройство %d: мощность %.1f кВт", last.id, last.max_power);
@@ -117,7 +129,7 @@ static int run_charger(int fd, Logger* logger, int* now, const Message* welcome)
     last.vehicle_index = -1;
 
     Message message;
-    while (net_receive(fd, &message) == ERR_OK) {
+    while (receive(fd, server, &message) == ERR_OK) {
         *now = message.now;
         if (message.type == MSG_END) {
             logger_write(logger, "моделирование завершено");
@@ -144,12 +156,22 @@ static int run_charger(int fd, Logger* logger, int* now, const Message* welcome)
         last = *charger;
 
         message.type = MSG_RESULT;
-        if (net_send(fd, &message) != ERR_OK) {
+        if (net_send_to(fd, server, &message) != ERR_OK) {
             break;
         }
     }
     logger_write(logger, "связь с сервером потеряна");
     return 1;
+}
+
+// skips packets not from the server and extra welcomes
+static ErrorCode receive(int fd, const struct sockaddr_in* server, Message* message) {
+    struct sockaddr_in from;
+    ErrorCode error;
+    do {
+        error = net_receive_from(fd, message, &from, -1);
+    } while (error == ERR_OK && (!net_same_address(&from, server) || message->type == MSG_WELCOME));
+    return error;
 }
 
 // what changed since the last message

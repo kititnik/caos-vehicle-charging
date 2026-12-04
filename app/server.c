@@ -20,10 +20,8 @@ typedef struct Server {
     // cars first, then chargers
     Remote* remotes;
     int remotes_count;
-    int listen_fd;
+    int fd;
     int failed;
-    // same slots as logger.watcher_fds
-    char watcher_peers[MAX_WATCHERS][PEER_SIZE];
 } Server;
 
 typedef enum {
@@ -42,9 +40,7 @@ static ErrorCode subscribe_all(Server* server);
 static ErrorCode accept_all(Server* server);
 static ErrorCode accept_one(Server* server, int* joined);
 static void accept_waiting(Server* server);
-static void attach_watcher(Server* server, int fd, const char* peer);
-static void drop_gone_watchers(Server* server);
-static Remote* find_slot(Server* server, const Message* hello);
+static Remote* find_slot(Server* server, const Message* hello, const struct sockaddr_in* from);
 static void send_end(Server* server);
 static const char* config_error_message(ErrorCode error);
 static const char* end_reason(const Server* server);
@@ -82,8 +78,6 @@ int main(int argc, char** argv) {
         fprintf(stderr, "cannot install interrupt handler\n");
         return 1;
     }
-    // a dead client gives an error from write instead of killing us
-    signal(SIGPIPE, SIG_IGN);
 
     Server server;
     if (start_server(&server, config_path, address, port) != ERR_OK) {
@@ -101,7 +95,6 @@ int main(int argc, char** argv) {
 
     while (error == ERR_OK && !interrupted && !server.failed && !sim_is_finished(&server.sim)) {
         accept_waiting(&server);
-        drop_gone_watchers(&server);
         sim_tick(&server.sim);
         usleep(server.sim.display_delay_ms * 1000);
     }
@@ -158,9 +151,9 @@ static ErrorCode start_server(Server* server, const char* config_path, const cha
     }
     if (error == ERR_OK) {
         opened = OPENED_REMOTES;
-        error = net_listen(address, port, &server->listen_fd);
+        error = net_bind(address, port, &server->fd);
         if (error != ERR_OK) {
-            fprintf(stderr, "cannot listen on %s:%s\n", address, port);
+            fprintf(stderr, "cannot bind %s:%s\n", address, port);
         }
     }
     if (error != ERR_OK) {
@@ -171,19 +164,7 @@ static ErrorCode start_server(Server* server, const char* config_path, const cha
 
 static void stop_server(Server* server, Opened opened) {
     if (opened >= OPENED_SOCKET) {
-        close(server->listen_fd);
-        for (int i = 0; i < MAX_WATCHERS; i++) {
-            if (server->logger.watcher_fds[i] >= 0) {
-                close(server->logger.watcher_fds[i]);
-            }
-        }
-    }
-    if (opened >= OPENED_REMOTES) {
-        for (int i = 0; i < server->remotes_count; i++) {
-            if (server->remotes[i].fd >= 0) {
-                close(server->remotes[i].fd);
-            }
-        }
+        close(server->fd);
     }
     free(server->remotes);
     if (opened >= OPENED_SIM) {
@@ -234,29 +215,25 @@ static ErrorCode accept_all(Server* server) {
     return interrupted ? ERR_INTERRUPTED : error;
 }
 
-// a bad client is just dropped, only a broken listening socket is an error
+// bad packets are just dropped
 // a gone car or charger can come back into its old slot
 static ErrorCode accept_one(Server* server, int* joined) {
-    int fd;
-    char peer[PEER_SIZE];
-    ErrorCode error = net_accept(server->listen_fd, &fd, peer, sizeof(peer));
-    if (error != ERR_OK) {
+    Message message;
+    struct sockaddr_in from;
+    ErrorCode error = net_receive_from(server->fd, &message, &from, -1);
+    if (error == ERR_INTERRUPTED) {
         return error;
     }
-
-    Message message;
-    error = net_receive(fd, &message);
-    if (error == ERR_OK && message.type == MSG_WATCH) {
-        attach_watcher(server, fd, peer);
+    if (error != ERR_OK || message.type != MSG_HELLO) {
         return ERR_OK;
     }
-    Remote* remote = error == ERR_OK ? find_slot(server, &message) : NULL;
+
+    char peer[PEER_SIZE];
+    net_address_string(&from, peer, sizeof(peer));
+    Remote* remote = find_slot(server, &message, &from);
     if (remote == NULL) {
-        if (error != ERR_INTERRUPTED) {
-            logger_write(&server->logger, "подключение %s отклонено", peer);
-        }
-        close(fd);
-        return error == ERR_INTERRUPTED ? error : ERR_OK;
+        logger_write(&server->logger, "подключение %s отклонено", peer);
+        return ERR_OK;
     }
 
     TickOrder role = message.role;
@@ -271,13 +248,16 @@ static ErrorCode accept_one(Server* server, int* joined) {
     } else {
         message.charger = server->config.chargers[remote->index];
     }
-    error = net_send(fd, &message);
+    error = net_send_to(server->fd, &from, &message);
     if (error != ERR_OK) {
-        close(fd);
         return error == ERR_INTERRUPTED ? error : ERR_OK;
     }
+    if (remote->fd >= 0) {
+        return ERR_OK;
+    }
 
-    remote->fd = fd;
+    remote->fd = server->fd;
+    remote->address = from;
     if (role == ORDER_CHARGER) {
         server->config.chargers[remote->index].offline = 0;
     }
@@ -292,41 +272,13 @@ static ErrorCode accept_one(Server* server, int* joined) {
 
 static void accept_waiting(Server* server) {
     int joined = 0;
-    while (net_can_read(server->listen_fd) && accept_one(server, &joined) == ERR_OK) {
+    while (net_can_read(server->fd) && accept_one(server, &joined) == ERR_OK) {
     }
 }
 
-static void attach_watcher(Server* server, int fd, const char* peer) {
-    int* fds = server->logger.watcher_fds;
-    int slot = 0;
-    while (slot < MAX_WATCHERS && fds[slot] >= 0) {
-        slot++;
-    }
-    if (slot == MAX_WATCHERS) {
-        logger_write(&server->logger, "наблюдатель %s отклонён: уже %d", peer, MAX_WATCHERS);
-        close(fd);
-        return;
-    }
-    fds[slot] = fd;
-    snprintf(server->watcher_peers[slot], PEER_SIZE, "%s", peer);
-    logger_write(&server->logger, "наблюдатель подключился (%s)", peer);
-}
-
-// observers send nothing after watch, so readable means closed
-static void drop_gone_watchers(Server* server) {
-    int* fds = server->logger.watcher_fds;
-    for (int i = 0; i < MAX_WATCHERS; i++) {
-        if (fds[i] >= 0 && net_can_read(fds[i])) {
-            close(fds[i]);
-            fds[i] = -1;
-            logger_write(&server->logger, "наблюдатель отключился (%s)", server->watcher_peers[i]);
-        }
-    }
-}
-
-// free slot for the role and index from hello, NULL if wrong or taken
-static Remote* find_slot(Server* server, const Message* hello) {
-    if (hello->type != MSG_HELLO || hello->index < 0) {
+// slot for the role and index from hello, NULL if wrong or taken by someone else
+static Remote* find_slot(Server* server, const Message* hello, const struct sockaddr_in* from) {
+    if (hello->index < 0) {
         return NULL;
     }
     int cars_count = server->config.cars_count;
@@ -336,10 +288,13 @@ static Remote* find_slot(Server* server, const Message* hello) {
     } else if (hello->role == ORDER_CHARGER && hello->index < server->config.chargers_count) {
         remote = &server->remotes[cars_count + hello->index];
     }
-    return remote != NULL && remote->fd < 0 ? remote : NULL;
+    if (remote == NULL || (remote->fd >= 0 && !net_same_address(&remote->address, from))) {
+        return NULL;
+    }
+    return remote;
 }
 
-// errors do not matter, connections are closed right after
+// errors do not matter
 static void send_end(Server* server) {
     int cars_count = server->config.cars_count;
     for (int i = 0; i < server->remotes_count; i++) {
@@ -357,7 +312,7 @@ static void send_end(Server* server) {
         } else {
             message.charger = server->config.chargers[remote->index];
         }
-        net_send(remote->fd, &message);
+        net_send_to(remote->fd, &remote->address, &message);
     }
 }
 

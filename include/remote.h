@@ -1,12 +1,15 @@
 #ifndef REMOTE_H
 #define REMOTE_H
 
+#include <netinet/in.h>
+
 #include "sim_context.h"
 
 // server side of a participant that lives in a client
 typedef struct Remote {
-    // -1 while the client is gone
+    // server socket, -1 while the client is gone
     int fd;
+    struct sockaddr_in address;
     // in cars or chargers array
     int index;
 } Remote;
