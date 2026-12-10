@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #define MESSAGE_SIZE 256
@@ -13,9 +14,8 @@ ErrorCode logger_init(Logger* logger, const int* now, const char* file_path) {
     }
     logger->console_fd = STDOUT_FILENO;
     logger->file_fd = -1;
-    for (int i = 0; i < MAX_WATCHERS; i++) {
-        logger->watcher_fds[i] = -1;
-    }
+    logger->watch_fd = -1;
+    logger->watchers_count = 0;
     logger->now = now;
 
     if (file_path != NULL) {
@@ -64,9 +64,8 @@ void logger_write(const Logger* logger, const char* format, ...) {
     if (logger->file_fd >= 0) {
         write(logger->file_fd, message, (size_t)length + 1);
     }
-    for (int i = 0; i < MAX_WATCHERS; i++) {
-        if (logger->watcher_fds[i] >= 0) {
-            write(logger->watcher_fds[i], message, (size_t)length + 1);
-        }
+    for (int i = 0; i < logger->watchers_count; i++) {
+        sendto(logger->watch_fd, message, (size_t)length + 1, 0,
+               (const struct sockaddr*)&logger->watchers[i], sizeof(logger->watchers[i]));
     }
 }

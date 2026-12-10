@@ -2,6 +2,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "config_file.h"
@@ -11,6 +13,7 @@
 #include "stats.h"
 
 #define PEER_SIZE 64
+#define WATCHER_TIMEOUT_SECS 10
 
 typedef struct Server {
     Config config;
@@ -22,6 +25,8 @@ typedef struct Server {
     int remotes_count;
     int fd;
     int failed;
+    // last watch from the observer, same order as logger.watchers
+    time_t watcher_seen[MAX_WATCHERS];
 } Server;
 
 typedef enum {
@@ -40,6 +45,11 @@ static ErrorCode subscribe_all(Server* server);
 static ErrorCode accept_all(Server* server);
 static ErrorCode accept_one(Server* server, int* joined);
 static void accept_waiting(Server* server);
+static void watch(Server* server, const struct sockaddr_in* from);
+static void unwatch(Server* server, const struct sockaddr_in* from);
+static void remove_watcher(Server* server, int i, const char* why);
+static void drop_gone_watchers(Server* server);
+static void send_close(Server* server, const struct sockaddr_in* to);
 static Remote* find_slot(Server* server, const Message* hello, const struct sockaddr_in* from);
 static void send_end(Server* server);
 static const char* config_error_message(ErrorCode error);
@@ -95,6 +105,7 @@ int main(int argc, char** argv) {
 
     while (error == ERR_OK && !interrupted && !server.failed && !sim_is_finished(&server.sim)) {
         accept_waiting(&server);
+        drop_gone_watchers(&server);
         sim_tick(&server.sim);
         usleep(server.sim.display_delay_ms * 1000);
     }
@@ -155,6 +166,7 @@ static ErrorCode start_server(Server* server, const char* config_path, const cha
         if (error != ERR_OK) {
             fprintf(stderr, "cannot bind %s:%s\n", address, port);
         }
+        server->logger.watch_fd = server->fd;
     }
     if (error != ERR_OK) {
         stop_server(server, opened);
@@ -224,6 +236,12 @@ static ErrorCode accept_one(Server* server, int* joined) {
     if (error == ERR_INTERRUPTED) {
         return error;
     }
+    if (error == ERR_OK && message.type == MSG_WATCH) {
+        watch(server, &from);
+    }
+    if (error == ERR_OK && message.type == MSG_BYE) {
+        unwatch(server, &from);
+    }
     if (error != ERR_OK || message.type != MSG_HELLO) {
         return ERR_OK;
     }
@@ -276,6 +294,61 @@ static void accept_waiting(Server* server) {
     }
 }
 
+// first watch adds the observer, the next ones are keepalive
+static void watch(Server* server, const struct sockaddr_in* from) {
+    Logger* logger = &server->logger;
+    for (int i = 0; i < logger->watchers_count; i++) {
+        if (net_same_address(&logger->watchers[i], from)) {
+            server->watcher_seen[i] = time(NULL);
+            return;
+        }
+    }
+    char peer[PEER_SIZE];
+    net_address_string(from, peer, sizeof(peer));
+    if (logger->watchers_count == MAX_WATCHERS) {
+        logger_write(logger, "наблюдатель %s отклонён: уже %d", peer, MAX_WATCHERS);
+        send_close(server, from);
+        return;
+    }
+    logger->watchers[logger->watchers_count] = *from;
+    server->watcher_seen[logger->watchers_count] = time(NULL);
+    logger->watchers_count++;
+    logger_write(logger, "наблюдатель подключился (%s)", peer);
+}
+
+static void unwatch(Server* server, const struct sockaddr_in* from) {
+    for (int i = 0; i < server->logger.watchers_count; i++) {
+        if (net_same_address(&server->logger.watchers[i], from)) {
+            remove_watcher(server, i, "отключился");
+            return;
+        }
+    }
+}
+
+static void remove_watcher(Server* server, int i, const char* why) {
+    Logger* logger = &server->logger;
+    char peer[PEER_SIZE];
+    net_address_string(&logger->watchers[i], peer, sizeof(peer));
+    logger->watchers_count--;
+    logger->watchers[i] = logger->watchers[logger->watchers_count];
+    server->watcher_seen[i] = server->watcher_seen[logger->watchers_count];
+    logger_write(logger, "наблюдатель %s (%s)", why, peer);
+}
+
+static void drop_gone_watchers(Server* server) {
+    time_t now = time(NULL);
+    for (int i = server->logger.watchers_count - 1; i >= 0; i--) {
+        if (now - server->watcher_seen[i] > WATCHER_TIMEOUT_SECS) {
+            remove_watcher(server, i, "не отвечает, отключён");
+        }
+    }
+}
+
+// empty datagram tells the observer to exit
+static void send_close(Server* server, const struct sockaddr_in* to) {
+    sendto(server->fd, "", 0, 0, (const struct sockaddr*)to, sizeof(*to));
+}
+
 // slot for the role and index from hello, NULL if wrong or taken by someone else
 static Remote* find_slot(Server* server, const Message* hello, const struct sockaddr_in* from) {
     if (hello->index < 0) {
@@ -313,6 +386,9 @@ static void send_end(Server* server) {
             message.charger = server->config.chargers[remote->index];
         }
         net_send_to(remote->fd, &remote->address, &message);
+    }
+    for (int i = 0; i < server->logger.watchers_count; i++) {
+        send_close(server, &server->logger.watchers[i]);
     }
 }
 

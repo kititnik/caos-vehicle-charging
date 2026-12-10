@@ -1,6 +1,8 @@
 #ifndef LOGGER_H
 #define LOGGER_H
 
+#include <netinet/in.h>
+
 #include "error_code.h"
 
 #define MAX_WATCHERS 16
@@ -8,8 +10,10 @@
 typedef struct Logger {
     int console_fd;
     int file_fd;
-    // observer sockets or -1, not owned
-    int watcher_fds[MAX_WATCHERS];
+    // server socket or -1, not owned
+    int watch_fd;
+    struct sockaddr_in watchers[MAX_WATCHERS];
+    int watchers_count;
     // points at sim.now for timestamps
     const int* now;
 } Logger;
