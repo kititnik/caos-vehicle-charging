@@ -1,12 +1,12 @@
 #!/bin/bash
 
 # server and all clients on this machine from one terminal
-# usage: ./run_tcp.sh --config <file> [port]
+# usage: ./run_udp.sh --config <file> [port]
 
 CONFIG="$2"
 PORT="${3:-5000}"
 
-# ctrl+c goes to the server only, clients exit when it closes connections
+# ctrl+c goes to the server only, clients exit when it sends end
 trap '' INT
 
 cars=$(grep -c '^car ' "$CONFIG")

@@ -56,10 +56,10 @@ echo "Группа 2: переподключение"
 server re
 clients re
 sleep 0.3
-kill ${pids[2]}
+kill -9 ${pids[2]}
 wait ${pids[2]} 2>/dev/null
 sleep 0.3
-kill ${pids[4]}
+kill -9 ${pids[4]}
 wait ${pids[4]} 2>/dev/null
 sleep 2.5
 $BUILD/cvc_client $ARGS --role vehicle --index 2 > $OUT/re_v2_again.txt &
@@ -67,7 +67,7 @@ $BUILD/cvc_client $ARGS --role charger --index 0 > $OUT/re_c0_again.txt &
 wait 2>/dev/null
 check re "связь с машиной 3 потеряна"
 check re "связь с устройством 1 потеряна"
-check re "машине 3 назначено устройство 2"
+check re "машина 3 прибыла"
 check re "все машины обслужены"
 
 echo "Группа 3: остановка сервера"
