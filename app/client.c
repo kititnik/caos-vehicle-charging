@@ -1,3 +1,4 @@
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,6 +14,9 @@ static int run_vehicle(int fd, const struct sockaddr_in* server, Logger* logger,
 static int run_charger(int fd, const struct sockaddr_in* server, Logger* logger, int* now, const Message* welcome);
 static ErrorCode receive(int fd, const struct sockaddr_in* server, Message* message);
 static void report_vehicle(Logger* logger, const Vehicle* before, const Vehicle* after);
+static void on_interrupt(int signum);
+
+static volatile sig_atomic_t interrupted = 0;
 
 int main(int argc, char** argv) {
     const char* address = NULL;
@@ -45,6 +49,15 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    struct sigaction action;
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = on_interrupt;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGINT, &action, NULL) != 0 || sigaction(SIGTERM, &action, NULL) != 0) {
+        fprintf(stderr, "cannot install interrupt handler\n");
+        return 1;
+    }
+
     int fd;
     struct sockaddr_in server;
     if (net_open(address, port, &fd, &server) != ERR_OK) {
@@ -60,7 +73,7 @@ int main(int argc, char** argv) {
     hello.index = index;
     Message message;
     int welcomed = 0;
-    for (int i = 0; i < HELLO_ATTEMPTS && !welcomed; i++) {
+    for (int i = 0; i < HELLO_ATTEMPTS && !welcomed && !interrupted; i++) {
         struct sockaddr_in from;
         welcomed = net_send_to(fd, &server, &hello) == ERR_OK &&
                    net_receive_from(fd, &message, &from, HELLO_TIMEOUT_MS) == ERR_OK &&
@@ -78,6 +91,14 @@ int main(int argc, char** argv) {
     logger_init(&logger, &now, NULL);
     int code = role == ORDER_VEHICLE ? run_vehicle(fd, &server, &logger, &now, &message)
                                      : run_charger(fd, &server, &logger, &now, &message);
+    if (code != 0 && interrupted) {
+        hello.type = MSG_BYE;
+        net_send_to(fd, &server, &hello);
+        logger_write(&logger, "клиент остановлен");
+        code = 128 + interrupted;
+    } else if (code != 0) {
+        logger_write(&logger, "связь с сервером потеряна");
+    }
     logger_close(&logger);
     close(fd);
     return code;
@@ -116,7 +137,6 @@ static int run_vehicle(int fd, const struct sockaddr_in* server, Logger* logger,
             break;
         }
     }
-    logger_write(logger, "связь с сервером потеряна");
     return 1;
 }
 
@@ -160,7 +180,6 @@ static int run_charger(int fd, const struct sockaddr_in* server, Logger* logger,
             break;
         }
     }
-    logger_write(logger, "связь с сервером потеряна");
     return 1;
 }
 
@@ -202,4 +221,8 @@ static void report_vehicle(Logger* logger, const Vehicle* before, const Vehicle*
         default:
             break;
     }
+}
+
+static void on_interrupt(int signum) {
+    interrupted = signum;
 }

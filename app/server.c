@@ -14,6 +14,7 @@
 
 #define PEER_SIZE 64
 #define WATCHER_TIMEOUT_SECS 10
+#define END_REPEATS 3
 
 typedef struct Server {
     Config config;
@@ -46,7 +47,7 @@ static ErrorCode accept_all(Server* server);
 static ErrorCode accept_one(Server* server, int* joined);
 static void accept_waiting(Server* server);
 static void watch(Server* server, const struct sockaddr_in* from);
-static void unwatch(Server* server, const struct sockaddr_in* from);
+static void bye(Server* server, const struct sockaddr_in* from);
 static void remove_watcher(Server* server, int i, const char* why);
 static void drop_gone_watchers(Server* server);
 static void send_close(Server* server, const struct sockaddr_in* to);
@@ -114,8 +115,10 @@ int main(int argc, char** argv) {
     }
     stats_print(&server.sim, end_reason(&server));
 
-    // clients get the final state and exit
-    send_end(&server);
+    // clients get the final state and exit, sent a few times in case some get lost
+    for (int i = 0; i < END_REPEATS; i++) {
+        send_end(&server);
+    }
     int code = interrupted ? 128 + interrupted : (server.failed ? 1 : 0);
     stop_server(&server, OPENED_SOCKET);
     return code;
@@ -240,7 +243,7 @@ static ErrorCode accept_one(Server* server, int* joined) {
         watch(server, &from);
     }
     if (error == ERR_OK && message.type == MSG_BYE) {
-        unwatch(server, &from);
+        bye(server, &from);
     }
     if (error != ERR_OK || message.type != MSG_HELLO) {
         return ERR_OK;
@@ -316,12 +319,26 @@ static void watch(Server* server, const struct sockaddr_in* from) {
     logger_write(logger, "наблюдатель подключился (%s)", peer);
 }
 
-static void unwatch(Server* server, const struct sockaddr_in* from) {
+// an observer or a client leaves
+static void bye(Server* server, const struct sockaddr_in* from) {
     for (int i = 0; i < server->logger.watchers_count; i++) {
         if (net_same_address(&server->logger.watchers[i], from)) {
             remove_watcher(server, i, "отключился");
             return;
         }
+    }
+    for (int i = 0; i < server->remotes_count; i++) {
+        Remote* remote = &server->remotes[i];
+        if (remote->fd < 0 || !net_same_address(&remote->address, from)) {
+            continue;
+        }
+        remote->fd = -1;
+        if (i < server->config.cars_count) {
+            logger_write(&server->logger, "машина %d отключилась", remote->index + 1);
+        } else {
+            logger_write(&server->logger, "устройство %d отключилось", remote->index + 1);
+        }
+        return;
     }
 }
 
